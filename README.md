@@ -34,6 +34,8 @@ The libsais is memory-bound, so performance scales primarily with memory bandwid
 ## Changes
 _For the full changelog, see [CHANGES](CHANGES)._
 
+* November 29, 2026 (2.12.3)
+  * Improved performance of permuted longest common prefix array (PLCP) construction, both single- and multi-threaded.
 * November 9, 2026 (2.12.2)
   * Improved performance of suffix array and Burrows-Wheeler transform construction and of the inverse Burrows-Wheeler transform, both single- and multi-threaded.
   * Fixed a hang at process exit with MinGW (libgomp) after a multi-threaded inverse BWT: inverse BWT now uses the requested number of threads in every parallel region, as suffix array construction does.
@@ -144,7 +146,7 @@ _For the full changelog, see [CHANGES](CHANGES)._
 CPMAddPackage(
   NAME libsais
   GITHUB_REPOSITORY IlyaGrebnov/libsais
-  GIT_TAG v2.12.2
+  GIT_TAG v2.12.3
   OPTIONS
     "LIBSAIS_USE_OPENMP OFF"
     "LIBSAIS_BUILD_SHARED_LIB OFF"

@@ -91,6 +91,15 @@ typedef size_t                          fast_uint_t;
 #define LIBSAIS_NONUNIQUE_SAMPLES               (512)
 #define LIBSAIS_NONUNIQUE_SPLIT_SIZE            (128)
 
+#define LIBSAIS_PLCP_SAMPLES                    (1024)
+#define LIBSAIS_PLCP_BATCH_SIZE                 (64)
+#define LIBSAIS_PLCP_PREFETCH_THRESHOLD         (25)
+#define LIBSAIS_PLCP_IRREDUCIBLE_THRESHOLD      (50)
+
+#if defined(LIBSAIS_OPENMP)
+#define LIBSAIS_PLCP_PER_THREAD_CHUNKS          (16)
+#endif
+
 #define LIBSAIS_FLAGS_NONE              (0)
 #define LIBSAIS_FLAGS_BWT               (1)
 #define LIBSAIS_FLAGS_GSA               (2)
@@ -281,8 +290,25 @@ typedef struct LIBSAIS_UNBWT_CONTEXT
     #else
         #define libsais_bswap16(x) ((uint16_t)(x >> 8) | (uint16_t)(x << 8))
     #endif
+
+    #define libsais_le64(x) (x)
 #elif !defined(__LITTLE_ENDIAN__) && defined(__BIG_ENDIAN__)
+    #if defined(__has_builtin)
+        #if __has_builtin(__builtin_bswap64)
+            #define HAS_BUILTIN_BSWAP64
+        #endif
+    #elif defined(__GNUC__) && (((__GNUC__ == 4) && (__GNUC_MINOR__ >= 3)) || (__GNUC__ >= 5))
+        #define HAS_BUILTIN_BSWAP64
+    #endif
+
+    #if defined(HAS_BUILTIN_BSWAP64)
+        #define libsais_bswap64(x) (__builtin_bswap64(x))
+    #else
+        #define libsais_bswap64(x) (((x) << 56) | (((x) << 40) & 0x00ff000000000000ull) | (((x) << 24) & 0x0000ff0000000000ull) | (((x) << 8) & 0x000000ff00000000ull) | (((x) >> 8) & 0x00000000ff000000ull) | (((x) >> 24) & 0x0000000000ff0000ull) | (((x) >> 40) & 0x000000000000ff00ull) | ((x) >> 56))
+    #endif
+
     #define libsais_bswap16(x) (x)
+    #define libsais_le64(x) (libsais_bswap64(x))
 #else
     #error Your compiler, configuration or platform is not supported.
 #endif
@@ -6770,6 +6796,8 @@ static void libsais_place_lms_suffixes_interval_8u(sa_sint_t * RESTRICT SA, sa_s
 #else
     static fast_sint_t libsais_ctz64(uint64_t x) { unsigned long index; if ((uint32_t)x != 0) { _BitScanForward(&index, (unsigned long)(uint32_t)x); return (fast_sint_t)index; } _BitScanForward(&index, (unsigned long)(uint32_t)(x >> 32)); return (fast_sint_t)index + 32; }
 #endif
+
+#define libsais_equal_bytes64(x) (libsais_ctz64(libsais_le64(x)) >> 3)
 
 #define LIBSAIS_PLACE_CHUNK_SIZE        (16)
 
@@ -13909,6 +13937,11 @@ int32_t libsais_unbwt_cyclic_omp(const uint8_t * T, uint8_t * U, int32_t * A, in
 
 #endif
 
+static void libsais_compute_plcp_touch(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    fast_sint_t i, j; for (i = omp_block_start, j = omp_block_start + omp_block_size; i < j; i += 1024) { PLCP[i] = 0; }
+}
+
 static void libsais_compute_phi(const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, sa_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
 {
     const fast_sint_t prefetch_distance = 64;
@@ -13960,6 +13993,70 @@ static void libsais_compute_phi_omp(const sa_sint_t * RESTRICT SA, sa_sint_t * R
     }
 }
 
+#define LIBSAIS_PLCP_FAST_MATCH (16)
+#define LIBSAIS_PLCP_INT_FAST_MATCH (LIBSAIS_PLCP_FAST_MATCH / 4)
+
+#if LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_SSE2
+
+static uint64_t libsais_compute_plcp_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)a), _mm_loadu_si128((const __m128i *)(const void *)b))) ^ 0xffff;
+}
+
+static uint64_t libsais_compute_plcp_gsa_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    __m128i x = _mm_loadu_si128((const __m128i *)(const void *)a), y = _mm_loadu_si128((const __m128i *)(const void *)b);
+
+    return (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_andnot_si128(_mm_cmpeq_epi8(x, _mm_setzero_si128()), _mm_cmpeq_epi8(x, y))) ^ 0xffff;
+}
+
+#define libsais_compute_plcp_fast_match_length(e) (libsais_ctz64(e))
+
+#elif LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64
+
+static uint64_t libsais_compute_plcp_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    return ~vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vceqq_u8(vld1q_u8(a), vld1q_u8(b))), 4)), 0);
+}
+
+static uint64_t libsais_compute_plcp_gsa_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    uint8x16_t x = vld1q_u8(a), y = vld1q_u8(b);
+
+    return ~vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vbicq_u8(vceqq_u8(x, y), vceqzq_u8(x))), 4)), 0);
+}
+
+#define libsais_compute_plcp_fast_match_length(e) (libsais_ctz64(e) >> 2)
+
+#else
+
+static uint64_t libsais_compute_plcp_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    uint64_t x, y;
+
+    memcpy(&x, &a[0], sizeof(uint64_t)); memcpy(&y, &b[0], sizeof(uint64_t)); if (x != y) { return (uint64_t)(1 + libsais_equal_bytes64(x ^ y)); }
+    memcpy(&x, &a[8], sizeof(uint64_t)); memcpy(&y, &b[8], sizeof(uint64_t)); if (x != y) { return (uint64_t)(9 + libsais_equal_bytes64(x ^ y)); }
+
+    return 0;
+}
+
+static uint64_t libsais_compute_plcp_gsa_fast_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    uint64_t x, y;
+
+    memcpy(&x, &a[0], sizeof(uint64_t)); memcpy(&y, &b[0], sizeof(uint64_t)); y = (x ^ y) | ~(((x & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | x | 0x7f7f7f7f7f7f7f7full); if (y != 0) { return (uint64_t)(1 + libsais_equal_bytes64(y)); }
+    memcpy(&x, &a[8], sizeof(uint64_t)); memcpy(&y, &b[8], sizeof(uint64_t)); y = (x ^ y) | ~(((x & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | x | 0x7f7f7f7f7f7f7f7full); if (y != 0) { return (uint64_t)(9 + libsais_equal_bytes64(y)); }
+
+    return 0;
+}
+
+#define libsais_compute_plcp_fast_match_length(e) ((fast_sint_t)(e) - 1)
+
+#endif
+
+#define libsais_compute_plcp_int_fast_match(a, b) libsais_compute_plcp_fast_match((const uint8_t *)(const void *)(a), (const uint8_t *)(const void *)(b))
+#define libsais_compute_plcp_int_fast_match_length(e) (libsais_compute_plcp_fast_match_length(e) >> 2)
+
 static void libsais_compute_plcp(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT PLCP, fast_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
 {
     const fast_sint_t prefetch_distance = 64;
@@ -13968,10 +14065,30 @@ static void libsais_compute_plcp(const uint8_t * RESTRICT T, sa_sint_t * RESTRIC
     for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance; i < j; i += 1)
     {
         libsais_prefetchw(&PLCP[i + 2 * prefetch_distance]);
-        libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
 
         fast_sint_t k = PLCP[i], m = n - (i > k ? i : k);
-        while (l < m && T[i + l] == T[k + l]) { l++; }
+        if (l < LIBSAIS_PLCP_FAST_MATCH && m >= LIBSAIS_PLCP_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]]);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (LIBSAIS_PLCP_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_fast_match(&T[i], &T[k]);
+            if (e != 0) { l = libsais_compute_plcp_fast_match_length(e); } else { l = LIBSAIS_PLCP_FAST_MATCH; while (l < m && T[i + l] == T[k + l]) { l++; } }
+        }
+        else if (l < 2 * LIBSAIS_PLCP_FAST_MATCH && m >= 2 * LIBSAIS_PLCP_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + LIBSAIS_PLCP_FAST_MATCH);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (2 * LIBSAIS_PLCP_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_fast_match(&T[i + LIBSAIS_PLCP_FAST_MATCH], &T[k + LIBSAIS_PLCP_FAST_MATCH]);
+            if (e != 0) { l = LIBSAIS_PLCP_FAST_MATCH + libsais_compute_plcp_fast_match_length(e); } else { l = 2 * LIBSAIS_PLCP_FAST_MATCH; while (l < m && T[i + l] == T[k + l]) { l++; } }
+        }
+        else
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
+
+            while (l < m && T[i + l] == T[k + l]) { l++; }
+        }
 
         PLCP[i] = (sa_sint_t)l; l -= (l != 0);
     }
@@ -14008,7 +14125,7 @@ static void libsais_compute_plcp_omp(const uint8_t * RESTRICT T, sa_sint_t * RES
     }
 }
 
-static void libsais_compute_plcp_gsa(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+static void libsais_compute_plcp_gsa(const uint8_t * RESTRICT T, sa_sint_t * RESTRICT PLCP, fast_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
 {
     const fast_sint_t prefetch_distance = 64;
 
@@ -14016,10 +14133,30 @@ static void libsais_compute_plcp_gsa(const uint8_t * RESTRICT T, sa_sint_t * RES
     for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance; i < j; i += 1)
     {
         libsais_prefetchw(&PLCP[i + 2 * prefetch_distance]);
-        libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
 
-        fast_sint_t k = PLCP[i];
-        while (T[i + l] > 0 && T[i + l] == T[k + l]) { l++; }
+        fast_sint_t k = PLCP[i], m = n - (i > k ? i : k);
+        if (l < LIBSAIS_PLCP_FAST_MATCH && m >= LIBSAIS_PLCP_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]]);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (LIBSAIS_PLCP_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_gsa_fast_match(&T[i], &T[k]);
+            if (e != 0) { l = libsais_compute_plcp_fast_match_length(e); } else { l = LIBSAIS_PLCP_FAST_MATCH; while (T[i + l] > 0 && T[i + l] == T[k + l]) { l++; } }
+        }
+        else if (l < 2 * LIBSAIS_PLCP_FAST_MATCH && m >= 2 * LIBSAIS_PLCP_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + LIBSAIS_PLCP_FAST_MATCH);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (2 * LIBSAIS_PLCP_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_gsa_fast_match(&T[i + LIBSAIS_PLCP_FAST_MATCH], &T[k + LIBSAIS_PLCP_FAST_MATCH]);
+            if (e != 0) { l = LIBSAIS_PLCP_FAST_MATCH + libsais_compute_plcp_fast_match_length(e); } else { l = 2 * LIBSAIS_PLCP_FAST_MATCH; while (T[i + l] > 0 && T[i + l] == T[k + l]) { l++; } }
+        }
+        else
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
+
+            while (T[i + l] > 0 && T[i + l] == T[k + l]) { l++; }
+        }
 
         PLCP[i] = (sa_sint_t)l; l -= (l != 0);
     }
@@ -14052,7 +14189,7 @@ static void libsais_compute_plcp_gsa_omp(const uint8_t * RESTRICT T, sa_sint_t *
         fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
         fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
 
-        libsais_compute_plcp_gsa(T, PLCP, omp_block_start, omp_block_size);
+        libsais_compute_plcp_gsa(T, PLCP, n, omp_block_start, omp_block_size);
     }
 }
 
@@ -14064,10 +14201,30 @@ static void libsais_compute_plcp_int(const int32_t * RESTRICT T, sa_sint_t * RES
     for (i = omp_block_start, j = omp_block_start + omp_block_size - prefetch_distance; i < j; i += 1)
     {
         libsais_prefetchw(&PLCP[i + 2 * prefetch_distance]);
-        libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
 
         fast_sint_t k = PLCP[i], m = n - (i > k ? i : k);
-        while (l < m && T[i + l] == T[k + l]) { l++; }
+        if (l < LIBSAIS_PLCP_INT_FAST_MATCH && m >= LIBSAIS_PLCP_INT_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]]);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (LIBSAIS_PLCP_INT_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_int_fast_match(&T[i], &T[k]);
+            if (e != 0) { l = libsais_compute_plcp_int_fast_match_length(e); } else { l = LIBSAIS_PLCP_INT_FAST_MATCH; while (l < m && T[i + l] == T[k + l]) { l++; } }
+        }
+        else if (l < 2 * LIBSAIS_PLCP_INT_FAST_MATCH && m >= 2 * LIBSAIS_PLCP_INT_FAST_MATCH)
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + LIBSAIS_PLCP_INT_FAST_MATCH);
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance]] + (2 * LIBSAIS_PLCP_INT_FAST_MATCH - 1));
+
+            uint64_t e = libsais_compute_plcp_int_fast_match(&T[i + LIBSAIS_PLCP_INT_FAST_MATCH], &T[k + LIBSAIS_PLCP_INT_FAST_MATCH]);
+            if (e != 0) { l = LIBSAIS_PLCP_INT_FAST_MATCH + libsais_compute_plcp_int_fast_match_length(e); } else { l = 2 * LIBSAIS_PLCP_INT_FAST_MATCH; while (l < m && T[i + l] == T[k + l]) { l++; } }
+        }
+        else
+        {
+            libsais_prefetchr(&T[PLCP[i + prefetch_distance] + l]);
+
+            while (l < m && T[i + l] == T[k + l]) { l++; }
+        }
 
         PLCP[i] = (sa_sint_t)l; l -= (l != 0);
     }
@@ -14103,6 +14260,567 @@ static void libsais_compute_plcp_int_omp(const int32_t * RESTRICT T, sa_sint_t *
         libsais_compute_plcp_int(T, PLCP, n, omp_block_start, omp_block_size);
     }
 }
+
+#if LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_AVX2
+
+#define LIBSAIS_PLCP_DIRECT_MATCH (32)
+#define LIBSAIS_PLCP_INT_DIRECT_MATCH (LIBSAIS_PLCP_DIRECT_MATCH / 4)
+
+static uint64_t libsais_compute_plcp_direct_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)a), _mm256_loadu_si256((const __m256i *)(const void *)b))) ^ 0xffffffff;
+}
+
+static uint64_t libsais_compute_plcp_gsa_direct_match(const uint8_t * RESTRICT a, const uint8_t * RESTRICT b)
+{
+    __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)a), y = _mm256_loadu_si256((const __m256i *)(const void *)b);
+
+    return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_andnot_si256(_mm256_cmpeq_epi8(x, _mm256_setzero_si256()), _mm256_cmpeq_epi8(x, y))) ^ 0xffffffff;
+}
+
+#define libsais_compute_plcp_direct_match_length(e) (libsais_ctz64(e))
+
+#define libsais_compute_plcp_int_direct_match(a, b) libsais_compute_plcp_direct_match((const uint8_t *)(const void *)(a), (const uint8_t *)(const void *)(b))
+#define libsais_compute_plcp_int_direct_match_length(e) (libsais_compute_plcp_direct_match_length(e) >> 2)
+
+#else
+
+#define LIBSAIS_PLCP_DIRECT_MATCH LIBSAIS_PLCP_FAST_MATCH
+#define LIBSAIS_PLCP_INT_DIRECT_MATCH LIBSAIS_PLCP_INT_FAST_MATCH
+
+#define libsais_compute_plcp_direct_match(a, b) libsais_compute_plcp_fast_match(a, b)
+#define libsais_compute_plcp_gsa_direct_match(a, b) libsais_compute_plcp_gsa_fast_match(a, b)
+#define libsais_compute_plcp_direct_match_length(e) libsais_compute_plcp_fast_match_length(e)
+
+#define libsais_compute_plcp_int_direct_match(a, b) libsais_compute_plcp_int_fast_match(a, b)
+#define libsais_compute_plcp_int_direct_match_length(e) libsais_compute_plcp_int_fast_match_length(e)
+
+#endif
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_direct(const uint8_t * RESTRICT T, fast_sint_t n, fast_sint_t p, fast_sint_t q, fast_sint_t l)
+{
+    fast_sint_t m = n - (p > q ? p : q);
+
+    while (l + LIBSAIS_PLCP_DIRECT_MATCH <= m)
+    {
+        uint64_t e = libsais_compute_plcp_direct_match(&T[p + l], &T[q + l]);
+        if (e != 0) { return l + libsais_compute_plcp_direct_match_length(e); }
+
+        l += LIBSAIS_PLCP_DIRECT_MATCH;
+    }
+
+    while (l + 8 <= m)
+    {
+        uint64_t a, b; memcpy(&a, &T[p + l], sizeof(uint64_t)); memcpy(&b, &T[q + l], sizeof(uint64_t));
+        if (a != b) { return l + libsais_equal_bytes64(a ^ b); }
+
+        l += 8;
+    }
+
+    while (l < m && T[p + l] == T[q + l]) { l++; }
+
+    return l;
+}
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_int_direct(const int32_t * RESTRICT T, fast_sint_t n, fast_sint_t p, fast_sint_t q, fast_sint_t l)
+{
+    fast_sint_t m = n - (p > q ? p : q);
+
+    while (l + LIBSAIS_PLCP_INT_DIRECT_MATCH <= m)
+    {
+        uint64_t e = libsais_compute_plcp_int_direct_match(&T[p + l], &T[q + l]);
+        if (e != 0) { return l + libsais_compute_plcp_int_direct_match_length(e); }
+
+        l += LIBSAIS_PLCP_INT_DIRECT_MATCH;
+    }
+
+    while (l + 2 <= m)
+    {
+        uint64_t a, b; memcpy(&a, &T[p + l], sizeof(uint64_t)); memcpy(&b, &T[q + l], sizeof(uint64_t));
+        if (a != b) { return l + (libsais_equal_bytes64(a ^ b) >> 2); }
+
+        l += 2;
+    }
+
+    while (l < m && T[p + l] == T[q + l]) { l++; }
+
+    return l;
+}
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_gsa_direct(const uint8_t * RESTRICT T, fast_sint_t n, fast_sint_t p, fast_sint_t q, fast_sint_t l)
+{
+    fast_sint_t m = n - (p > q ? p : q);
+
+    while (l + LIBSAIS_PLCP_DIRECT_MATCH <= m)
+    {
+        uint64_t e = libsais_compute_plcp_gsa_direct_match(&T[p + l], &T[q + l]);
+        if (e != 0) { return l + libsais_compute_plcp_direct_match_length(e); }
+
+        l += LIBSAIS_PLCP_DIRECT_MATCH;
+    }
+
+    while (T[p + l] > 0 && T[p + l] == T[q + l]) { l++; }
+
+    return l;
+}
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_irreducible_sample(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, fast_sint_t n)
+{
+    fast_sint_t samples = (n >> 7) < LIBSAIS_PLCP_SAMPLES ? (n >> 7) : LIBSAIS_PLCP_SAMPLES;
+    fast_sint_t stride = samples > 0 ? (n - 1) / samples : 0, k = 0, i;
+
+    for (i = 0; i < samples * stride; i += stride)
+    {
+        fast_sint_t p = SA[i], q = SA[i + 1];
+        k += (p > 0 && q > 0) ? (fast_sint_t)(T[p - 1] != T[q - 1]) : 1;
+    }
+
+    return 100 * k < LIBSAIS_PLCP_IRREDUCIBLE_THRESHOLD * samples;
+}
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_int_irreducible_sample(const int32_t * RESTRICT T, const sa_sint_t * RESTRICT SA, fast_sint_t n)
+{
+    fast_sint_t samples = (n >> 7) < LIBSAIS_PLCP_SAMPLES ? (n >> 7) : LIBSAIS_PLCP_SAMPLES;
+    fast_sint_t stride = samples > 0 ? (n - 1) / samples : 0, k = 0, i;
+
+    for (i = 0; i < samples * stride; i += stride)
+    {
+        fast_sint_t p = SA[i], q = SA[i + 1];
+        k += (p > 0 && q > 0) ? (fast_sint_t)(T[p - 1] != T[q - 1]) : 1;
+    }
+
+    return 100 * k < LIBSAIS_PLCP_IRREDUCIBLE_THRESHOLD * samples;
+}
+
+static LIBSAIS_NOINLINE fast_sint_t libsais_compute_plcp_gsa_irreducible_sample(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, fast_sint_t n)
+{
+    fast_sint_t samples = (n >> 7) < LIBSAIS_PLCP_SAMPLES ? (n >> 7) : LIBSAIS_PLCP_SAMPLES;
+    fast_sint_t stride = samples > 0 ? (n - 1) / samples : 0, k = 0, i;
+
+    for (i = 0; i < samples * stride; i += stride)
+    {
+        fast_sint_t p = SA[i], q = SA[i + 1];
+        k += (p > 0 && q > 0) ? (fast_sint_t)((T[p - 1] != T[q - 1]) | (T[p - 1] == 0)) : 1;
+    }
+
+    return 100 * k < LIBSAIS_PLCP_IRREDUCIBLE_THRESHOLD * samples;
+}
+
+static void libsais_compute_plcp_irreducible(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const fast_sint_t prefetch_distance = 64;
+
+    sa_sint_t slots[LIBSAIS_PLCP_BATCH_SIZE];
+
+    fast_sint_t i, j, k, t, q, omp_block_end = omp_block_start + omp_block_size; fast_sint_t c, d;
+
+    i = omp_block_start > 0 ? omp_block_start : 1;
+    q = SA[i - 1]; c = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE;
+
+    for (k = 0, j = (omp_block_end < n - prefetch_distance ? omp_block_end : n - prefetch_distance) - (LIBSAIS_PLCP_BATCH_SIZE - 1); i < j; i += LIBSAIS_PLCP_BATCH_SIZE)
+    {
+        if (100 * k < LIBSAIS_PLCP_PREFETCH_THRESHOLD * LIBSAIS_PLCP_BATCH_SIZE)
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                q = SA[i + t + 0]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d); c = d;
+            }
+        }
+        else
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+
+                q = SA[i + t + 0]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d); c = d;
+            }
+        }
+
+        for (t = 0; t < k; t += 1)
+        {
+            fast_sint_t r = slots[t], p = SA[r - 1], m, l; q = SA[r]; m = n - (p > q ? p : q);
+
+            if (m >= 2 * LIBSAIS_PLCP_DIRECT_MATCH)
+            {
+                uint64_t e = libsais_compute_plcp_direct_match(&T[p], &T[q]);
+                if (e != 0) { l = libsais_compute_plcp_direct_match_length(e); }
+                else
+                {
+                    e = libsais_compute_plcp_direct_match(&T[p + LIBSAIS_PLCP_DIRECT_MATCH], &T[q + LIBSAIS_PLCP_DIRECT_MATCH]);
+                    l = e != 0 ? LIBSAIS_PLCP_DIRECT_MATCH + libsais_compute_plcp_direct_match_length(e) : libsais_compute_plcp_direct(T, n, p, q, 2 * LIBSAIS_PLCP_DIRECT_MATCH);
+                }
+            }
+            else
+            {
+                l = libsais_compute_plcp_direct(T, n, p, q, 0);
+            }
+
+            PLCP[q] = (sa_sint_t)l;
+        }
+    }
+
+    for (j = omp_block_end; i < j; i += 1)
+    {
+        q = SA[i]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE;
+        if (c != d)
+        {
+            PLCP[q] = (sa_sint_t)libsais_compute_plcp_direct(T, n, SA[i - 1], q, 0);
+        }
+
+        c = d;
+    }
+}
+
+static void libsais_compute_plcp_int_irreducible(const int32_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const fast_sint_t prefetch_distance = 64;
+
+    sa_sint_t slots[LIBSAIS_PLCP_BATCH_SIZE];
+
+    fast_sint_t i, j, k, t, q, omp_block_end = omp_block_start + omp_block_size; int64_t c, d;
+
+    i = omp_block_start > 0 ? omp_block_start : 1;
+    q = SA[i - 1]; c = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1;
+
+    for (k = 0, j = (omp_block_end < n - prefetch_distance ? omp_block_end : n - prefetch_distance) - (LIBSAIS_PLCP_BATCH_SIZE - 1); i < j; i += LIBSAIS_PLCP_BATCH_SIZE)
+    {
+        if (100 * k < LIBSAIS_PLCP_PREFETCH_THRESHOLD * LIBSAIS_PLCP_BATCH_SIZE)
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                q = SA[i + t + 0]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d); c = d;
+            }
+        }
+        else
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] + (LIBSAIS_PLCP_INT_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] + (LIBSAIS_PLCP_INT_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] + (LIBSAIS_PLCP_INT_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] + (LIBSAIS_PLCP_INT_DIRECT_MATCH - 1));
+
+                q = SA[i + t + 0]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d); c = d;
+            }
+        }
+
+        for (t = 0; t < k; t += 1)
+        {
+            fast_sint_t r = slots[t], p = SA[r - 1], m, l; q = SA[r]; m = n - (p > q ? p : q);
+
+            if (m >= 2 * LIBSAIS_PLCP_INT_DIRECT_MATCH)
+            {
+                uint64_t e = libsais_compute_plcp_int_direct_match(&T[p], &T[q]);
+                if (e != 0) { l = libsais_compute_plcp_int_direct_match_length(e); }
+                else
+                {
+                    e = libsais_compute_plcp_int_direct_match(&T[p + LIBSAIS_PLCP_INT_DIRECT_MATCH], &T[q + LIBSAIS_PLCP_INT_DIRECT_MATCH]);
+                    l = e != 0 ? LIBSAIS_PLCP_INT_DIRECT_MATCH + libsais_compute_plcp_int_direct_match_length(e) : libsais_compute_plcp_int_direct(T, n, p, q, 2 * LIBSAIS_PLCP_INT_DIRECT_MATCH);
+                }
+            }
+            else
+            {
+                l = libsais_compute_plcp_int_direct(T, n, p, q, 0);
+            }
+
+            PLCP[q] = (sa_sint_t)l;
+        }
+    }
+
+    for (j = omp_block_end; i < j; i += 1)
+    {
+        q = SA[i]; d = q > 0 ? (int64_t)T[q - 1] : (int64_t)INT32_MAX + 1;
+        if (c != d)
+        {
+            PLCP[q] = (sa_sint_t)libsais_compute_plcp_int_direct(T, n, SA[i - 1], q, 0);
+        }
+
+        c = d;
+    }
+}
+
+static void libsais_compute_plcp_gsa_irreducible(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const fast_sint_t prefetch_distance = 64;
+
+    sa_sint_t slots[LIBSAIS_PLCP_BATCH_SIZE];
+
+    fast_sint_t i, j, k, t, q, omp_block_end = omp_block_start + omp_block_size; fast_sint_t c, d;
+
+    i = omp_block_start > 0 ? omp_block_start : 1;
+    q = SA[i - 1]; c = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE;
+
+    for (k = 0, j = (omp_block_end < n - prefetch_distance ? omp_block_end : n - prefetch_distance) - (LIBSAIS_PLCP_BATCH_SIZE - 1); i < j; i += LIBSAIS_PLCP_BATCH_SIZE)
+    {
+        if (100 * k < LIBSAIS_PLCP_PREFETCH_THRESHOLD * LIBSAIS_PLCP_BATCH_SIZE)
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                q = SA[i + t + 0]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d) | (d == 0); c = d;
+            }
+        }
+        else
+        {
+            for (k = 0, t = 0; t < LIBSAIS_PLCP_BATCH_SIZE; t += 4)
+            {
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] - 1);
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] - 1);
+
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 0]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 1]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 2]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+                libsais_prefetchr(&T[SA[i + t + prefetch_distance + 3]] + (LIBSAIS_PLCP_DIRECT_MATCH - 1));
+
+                q = SA[i + t + 0]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 0); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 1]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 1); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 2]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 2); k += (c != d) | (d == 0); c = d;
+                q = SA[i + t + 3]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE; slots[k] = (sa_sint_t)(i + t + 3); k += (c != d) | (d == 0); c = d;
+            }
+        }
+
+        for (t = 0; t < k; t += 1)
+        {
+            fast_sint_t r = slots[t], p = SA[r - 1], m, l; q = SA[r]; m = n - (p > q ? p : q);
+
+            if (m >= 2 * LIBSAIS_PLCP_DIRECT_MATCH)
+            {
+                uint64_t e = libsais_compute_plcp_gsa_direct_match(&T[p], &T[q]);
+                if (e != 0) { l = libsais_compute_plcp_direct_match_length(e); }
+                else
+                {
+                    e = libsais_compute_plcp_gsa_direct_match(&T[p + LIBSAIS_PLCP_DIRECT_MATCH], &T[q + LIBSAIS_PLCP_DIRECT_MATCH]);
+                    l = e != 0 ? LIBSAIS_PLCP_DIRECT_MATCH + libsais_compute_plcp_direct_match_length(e) : libsais_compute_plcp_gsa_direct(T, n, p, q, 2 * LIBSAIS_PLCP_DIRECT_MATCH);
+                }
+            }
+            else
+            {
+                l = libsais_compute_plcp_gsa_direct(T, n, p, q, 0);
+            }
+
+            PLCP[q] = (sa_sint_t)l;
+        }
+    }
+
+    for (j = omp_block_end; i < j; i += 1)
+    {
+        q = SA[i]; d = q > 0 ? (fast_sint_t)T[q - 1] : ALPHABET_SIZE;
+        if ((c != d) | (d == 0))
+        {
+            PLCP[q] = (sa_sint_t)libsais_compute_plcp_gsa_direct(T, n, SA[i - 1], q, 0);
+        }
+
+        c = d;
+    }
+}
+
+#if (LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_AVX2) && (SAINT_BIT == 32)
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const __m256i spread = _mm256_setr_epi32(0, 1, 2, 3, 3, 3, 3, 3);
+
+    __m256i index = _mm256_add_epi32(_mm256_set1_epi32((int)omp_block_start), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    __m256i carry = _mm256_set1_epi32((int)omp_block_start);
+
+    fast_sint_t i, j, l;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size - 7; i < j; i += 8)
+    {
+        __m256i v = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(const void *)&PLCP[i]), index);
+
+        v = _mm256_max_epi32(v, _mm256_slli_si256(v, 4)); v = _mm256_max_epi32(v, _mm256_slli_si256(v, 8));
+        v = _mm256_max_epi32(v, _mm256_permutevar8x32_epi32(v, spread));
+
+        _mm256_storeu_si256((__m256i *)(void *)&PLCP[i], _mm256_sub_epi32(_mm256_max_epi32(v, carry), index));
+
+        carry = _mm256_max_epi32(_mm256_permutevar8x32_epi32(v, _mm256_set1_epi32(7)), carry); index = _mm256_add_epi32(index, _mm256_set1_epi32(8));
+    }
+
+    for (l = (fast_sint_t)_mm_cvtsi128_si32(_mm256_castsi256_si128(carry)), j += 7; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#elif (LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_SSE2) && (SAINT_BIT == 32)
+
+static __m128i libsais_max_4x32s(__m128i a, __m128i b)
+{
+    __m128i m = _mm_cmpgt_epi32(a, b);
+
+    return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b));
+}
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    __m128i index = _mm_add_epi32(_mm_set1_epi32((int)omp_block_start), _mm_setr_epi32(0, 1, 2, 3));
+    __m128i carry = _mm_set1_epi32((int)omp_block_start);
+
+    fast_sint_t i, j, l;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3; i < j; i += 4)
+    {
+        __m128i v = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(const void *)&PLCP[i]), index);
+
+        v = libsais_max_4x32s(v, _mm_slli_si128(v, 4)); v = libsais_max_4x32s(v, _mm_slli_si128(v, 8));
+
+        _mm_storeu_si128((__m128i *)(void *)&PLCP[i], _mm_sub_epi32(libsais_max_4x32s(v, carry), index));
+
+        carry = libsais_max_4x32s(_mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3)), carry); index = _mm_add_epi32(index, _mm_set1_epi32(4));
+    }
+
+    for (l = (fast_sint_t)_mm_cvtsi128_si32(carry), j += 3; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#elif (LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64) && (SAINT_BIT == 32)
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const int32_t lanes[4] = { 0, 1, 2, 3 };
+
+    int32x4_t index = vaddq_s32(vdupq_n_s32((int32_t)omp_block_start), vld1q_s32(lanes));
+    int32x4_t carry = vdupq_n_s32((int32_t)omp_block_start);
+    int32x4_t zero  = vdupq_n_s32(0);
+
+    fast_sint_t i, j, l;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3; i < j; i += 4)
+    {
+        int32x4_t v = vaddq_s32(vld1q_s32(&PLCP[i]), index);
+
+        v = vmaxq_s32(v, vextq_s32(zero, v, 3)); v = vmaxq_s32(v, vextq_s32(zero, v, 2));
+
+        vst1q_s32(&PLCP[i], vsubq_s32(vmaxq_s32(v, carry), index));
+
+        carry = vmaxq_s32(vdupq_laneq_s32(v, 3), carry); index = vaddq_s32(index, vdupq_n_s32(4));
+    }
+
+    for (l = (fast_sint_t)vgetq_lane_s32(carry, 0), j += 3; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#elif (LIBSAIS_CPU_FEATURE >= LIBSAIS_CPU_FEATURE_AVX2) && (SAINT_BIT == 64)
+
+static __m256i libsais_max_4x64s(__m256i a, __m256i b)
+{
+    return _mm256_blendv_epi8(b, a, _mm256_cmpgt_epi64(a, b));
+}
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    __m256i index = _mm256_add_epi64(_mm256_set1_epi64x((long long)omp_block_start), _mm256_setr_epi64x(0, 1, 2, 3));
+    __m256i carry = _mm256_set1_epi64x((long long)omp_block_start);
+
+    fast_sint_t i, j, l;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size - 3; i < j; i += 4)
+    {
+        __m256i v = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(const void *)&PLCP[i]), index);
+
+        v = libsais_max_4x64s(v, _mm256_slli_si256(v, 8)); v = libsais_max_4x64s(v, _mm256_permute4x64_epi64(v, _MM_SHUFFLE(1, 1, 1, 0)));
+
+        _mm256_storeu_si256((__m256i *)(void *)&PLCP[i], _mm256_sub_epi64(libsais_max_4x64s(v, carry), index));
+
+        carry = libsais_max_4x64s(_mm256_permute4x64_epi64(v, _MM_SHUFFLE(3, 3, 3, 3)), carry); index = _mm256_add_epi64(index, _mm256_set1_epi64x(4));
+    }
+
+    for (l = i > omp_block_start ? (fast_sint_t)PLCP[i - 1] + i - 1 : omp_block_start, j += 3; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#elif (LIBSAIS_CPU_FEATURE == LIBSAIS_CPU_FEATURE_A64) && (SAINT_BIT == 64)
+
+static int64x2_t libsais_max_2x64s(int64x2_t a, int64x2_t b)
+{
+    return vbslq_s64(vcgtq_s64(a, b), a, b);
+}
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    const int64_t lanes[2] = { 0, 1 };
+
+    int64x2_t index = vaddq_s64(vdupq_n_s64((int64_t)omp_block_start), vld1q_s64(lanes));
+    int64x2_t carry = vdupq_n_s64((int64_t)omp_block_start);
+    int64x2_t zero  = vdupq_n_s64(0);
+
+    fast_sint_t i, j, l;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size - 1; i < j; i += 2)
+    {
+        int64x2_t v = vaddq_s64(vld1q_s64(&PLCP[i]), index);
+
+        v = libsais_max_2x64s(v, vextq_s64(zero, v, 1));
+
+        vst1q_s64(&PLCP[i], vsubq_s64(libsais_max_2x64s(v, carry), index));
+
+        carry = libsais_max_2x64s(vdupq_laneq_s64(v, 1), carry); index = vaddq_s64(index, vdupq_n_s64(2));
+    }
+
+    for (l = (fast_sint_t)vgetq_lane_s64(carry, 0), j += 1; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#else
+
+static void libsais_compute_plcp_fill(sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    fast_sint_t i, j, l = omp_block_start;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size; i < j; i += 1)
+    {
+        fast_sint_t k = (fast_sint_t)PLCP[i] + i; l = k > l ? k : l; PLCP[i] = (sa_sint_t)(l - i);
+    }
+}
+
+#endif
 
 static void libsais_compute_lcp(const sa_sint_t * RESTRICT PLCP, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT LCP, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
 {
@@ -14156,6 +14874,205 @@ static void libsais_compute_lcp_omp(const sa_sint_t * RESTRICT PLCP, const sa_si
     }
 }
 
+static LIBSAIS_NOINLINE void libsais_compute_plcp_irreducible_fill(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n)
+{
+    memset(PLCP, 0, (size_t)n * sizeof(sa_sint_t));
+    libsais_compute_plcp_irreducible(T, SA, PLCP, n, 0, n);
+    libsais_compute_plcp_fill(PLCP, 0, n);
+}
+
+static LIBSAIS_NOINLINE void libsais_compute_plcp_int_irreducible_fill(const int32_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n)
+{
+    memset(PLCP, 0, (size_t)n * sizeof(sa_sint_t));
+    libsais_compute_plcp_int_irreducible(T, SA, PLCP, n, 0, n);
+    libsais_compute_plcp_fill(PLCP, 0, n);
+}
+
+static LIBSAIS_NOINLINE void libsais_compute_plcp_gsa_irreducible_fill(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n)
+{
+    memset(PLCP, 0, (size_t)n * sizeof(sa_sint_t));
+    libsais_compute_plcp_gsa_irreducible(T, SA, PLCP, n, 0, n);
+    libsais_compute_plcp_fill(PLCP, 0, n);
+}
+
+#if defined(LIBSAIS_OPENMP)
+
+static fast_sint_t libsais_compute_plcp_fill_carry(const sa_sint_t * RESTRICT PLCP, fast_sint_t omp_block_start, fast_sint_t omp_block_stride)
+{
+    fast_sint_t i, l = 0;
+
+    if (omp_block_start > 0)
+    {
+        for (i = omp_block_stride - 1; i < omp_block_start; i += omp_block_stride)
+        {
+            fast_sint_t e = (fast_sint_t)PLCP[i] - 1; l -= omp_block_stride; l = e > l ? e : l;
+        }
+    }
+
+    return l;
+}
+
+static void libsais_compute_plcp_fill_apply(sa_sint_t * RESTRICT PLCP, fast_sint_t l, fast_sint_t omp_block_start, fast_sint_t omp_block_size)
+{
+    fast_sint_t i, j;
+    for (i = omp_block_start, j = omp_block_start + omp_block_size; i < j && (fast_sint_t)PLCP[i] < l; i += 1, l -= 1)
+    {
+        PLCP[i] = (sa_sint_t)l;
+    }
+}
+
+static LIBSAIS_NOINLINE void libsais_compute_plcp_irreducible_fill_omp(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, sa_sint_t threads)
+{
+    if (threads == 1 || n < 65536) { libsais_compute_plcp_irreducible_fill(T, SA, PLCP, n); return; }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+
+        if (omp_num_threads == 1)
+        {
+            libsais_compute_plcp_irreducible_fill(T, SA, PLCP, n);
+        }
+        else
+        {
+            fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+            fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+            fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+            fast_sint_t chunk_size        = (n / (LIBSAIS_PLCP_PER_THREAD_CHUNKS * omp_num_threads) + LIBSAIS_PLCP_BATCH_SIZE) & (-LIBSAIS_PLCP_BATCH_SIZE);
+            fast_sint_t chunk_count       = (n + chunk_size - 1) / chunk_size;
+            fast_sint_t c;
+
+            memset(&PLCP[omp_block_start], 0, (size_t)omp_block_size * sizeof(sa_sint_t));
+
+            #pragma omp barrier
+
+            #pragma omp for schedule(dynamic, 1)
+            for (c = 0; c < chunk_count; ++c)
+            {
+                fast_sint_t chunk_start = c * chunk_size;
+
+                libsais_compute_plcp_irreducible(T, SA, PLCP, n, chunk_start, n - chunk_start < chunk_size ? n - chunk_start : chunk_size);
+            }
+
+            libsais_compute_plcp_fill(PLCP, omp_block_start, omp_block_size);
+
+            #pragma omp barrier
+
+            {
+                fast_sint_t l = libsais_compute_plcp_fill_carry(PLCP, omp_block_start, omp_block_stride);
+
+                #pragma omp barrier
+
+                libsais_compute_plcp_fill_apply(PLCP, l, omp_block_start, omp_block_size);
+            }
+        }
+    }
+}
+
+static LIBSAIS_NOINLINE void libsais_compute_plcp_int_irreducible_fill_omp(const int32_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, sa_sint_t threads)
+{
+    if (threads == 1 || n < 65536) { libsais_compute_plcp_int_irreducible_fill(T, SA, PLCP, n); return; }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+
+        if (omp_num_threads == 1)
+        {
+            libsais_compute_plcp_int_irreducible_fill(T, SA, PLCP, n);
+        }
+        else
+        {
+            fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+            fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+            fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+            fast_sint_t chunk_size        = (n / (LIBSAIS_PLCP_PER_THREAD_CHUNKS * omp_num_threads) + LIBSAIS_PLCP_BATCH_SIZE) & (-LIBSAIS_PLCP_BATCH_SIZE);
+            fast_sint_t chunk_count       = (n + chunk_size - 1) / chunk_size;
+            fast_sint_t c;
+
+            memset(&PLCP[omp_block_start], 0, (size_t)omp_block_size * sizeof(sa_sint_t));
+
+            #pragma omp barrier
+
+            #pragma omp for schedule(dynamic, 1)
+            for (c = 0; c < chunk_count; ++c)
+            {
+                fast_sint_t chunk_start = c * chunk_size;
+
+                libsais_compute_plcp_int_irreducible(T, SA, PLCP, n, chunk_start, n - chunk_start < chunk_size ? n - chunk_start : chunk_size);
+            }
+
+            libsais_compute_plcp_fill(PLCP, omp_block_start, omp_block_size);
+
+            #pragma omp barrier
+
+            {
+                fast_sint_t l = libsais_compute_plcp_fill_carry(PLCP, omp_block_start, omp_block_stride);
+
+                #pragma omp barrier
+
+                libsais_compute_plcp_fill_apply(PLCP, l, omp_block_start, omp_block_size);
+            }
+        }
+    }
+}
+
+static LIBSAIS_NOINLINE void libsais_compute_plcp_gsa_irreducible_fill_omp(const uint8_t * RESTRICT T, const sa_sint_t * RESTRICT SA, sa_sint_t * RESTRICT PLCP, fast_sint_t n, sa_sint_t threads)
+{
+    if (threads == 1 || n < 65536) { libsais_compute_plcp_gsa_irreducible_fill(T, SA, PLCP, n); return; }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+
+        if (omp_num_threads == 1)
+        {
+            libsais_compute_plcp_gsa_irreducible_fill(T, SA, PLCP, n);
+        }
+        else
+        {
+            fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+            fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+            fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+            fast_sint_t chunk_size        = (n / (LIBSAIS_PLCP_PER_THREAD_CHUNKS * omp_num_threads) + LIBSAIS_PLCP_BATCH_SIZE) & (-LIBSAIS_PLCP_BATCH_SIZE);
+            fast_sint_t chunk_count       = (n + chunk_size - 1) / chunk_size;
+            fast_sint_t c;
+
+            memset(&PLCP[omp_block_start], 0, (size_t)omp_block_size * sizeof(sa_sint_t));
+
+            #pragma omp barrier
+
+            #pragma omp for schedule(dynamic, 1)
+            for (c = 0; c < chunk_count; ++c)
+            {
+                fast_sint_t chunk_start = c * chunk_size;
+
+                libsais_compute_plcp_gsa_irreducible(T, SA, PLCP, n, chunk_start, n - chunk_start < chunk_size ? n - chunk_start : chunk_size);
+            }
+
+            libsais_compute_plcp_fill(PLCP, omp_block_start, omp_block_size);
+
+            #pragma omp barrier
+
+            {
+                fast_sint_t l = libsais_compute_plcp_fill_carry(PLCP, omp_block_start, omp_block_stride);
+
+                #pragma omp barrier
+
+                libsais_compute_plcp_fill_apply(PLCP, l, omp_block_start, omp_block_size);
+            }
+        }
+    }
+}
+
+#endif
+
 int32_t libsais_plcp(const uint8_t * T, const int32_t * SA, int32_t * PLCP, int32_t n)
 {
     if ((T == NULL) || (SA == NULL) || (PLCP == NULL) || (n < 0))
@@ -14168,6 +15085,14 @@ int32_t libsais_plcp(const uint8_t * T, const int32_t * SA, int32_t * PLCP, int3
         return 0;
     }
 
+    if (libsais_compute_plcp_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_irreducible_fill(T, SA, PLCP, n);
+
+        return 0;
+    }
+
+    libsais_compute_plcp_touch(PLCP, 0, n);
     libsais_compute_phi_omp(SA, PLCP, n, 1);
     libsais_compute_plcp_omp(T, PLCP, n, 1);
 
@@ -14186,6 +15111,14 @@ int32_t libsais_plcp_gsa(const uint8_t * T, const int32_t * SA, int32_t * PLCP, 
         return 0;
     }
 
+    if (libsais_compute_plcp_gsa_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_gsa_irreducible_fill(T, SA, PLCP, n);
+
+        return 0;
+    }
+
+    libsais_compute_plcp_touch(PLCP, 0, n);
     libsais_compute_phi_omp(SA, PLCP, n, 1);
     libsais_compute_plcp_gsa_omp(T, PLCP, n, 1);
 
@@ -14204,6 +15137,14 @@ int32_t libsais_plcp_int(const int32_t * T, const int32_t * SA, int32_t * PLCP, 
         return 0;
     }
 
+    if (libsais_compute_plcp_int_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_int_irreducible_fill(T, SA, PLCP, n);
+
+        return 0;
+    }
+
+    libsais_compute_plcp_touch(PLCP, 0, n);
     libsais_compute_phi_omp(SA, PLCP, n, 1);
     libsais_compute_plcp_int_omp(T, PLCP, n, 1);
 
@@ -14244,8 +15185,37 @@ int32_t libsais_plcp_omp(const uint8_t * T, const int32_t * SA, int32_t * PLCP, 
     threads = threads > 0 ? threads : (omp_get_max_threads() / omp_get_num_threads());
     threads = threads > 0 ? threads : 1;
 
-    libsais_compute_phi_omp(SA, PLCP, n, threads);
-    libsais_compute_plcp_omp(T, PLCP, n, threads);
+    if (libsais_compute_plcp_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_irreducible_fill_omp(T, SA, PLCP, n, threads);
+
+        return 0;
+    }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+        libsais_compute_plcp_touch(PLCP, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_phi(SA, PLCP, n, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_plcp(T, PLCP, n, omp_block_start, omp_block_size);
+    }
 
     return 0;
 }
@@ -14265,8 +15235,37 @@ int32_t libsais_plcp_gsa_omp(const uint8_t * T, const int32_t * SA, int32_t * PL
     threads = threads > 0 ? threads : (omp_get_max_threads() / omp_get_num_threads());
     threads = threads > 0 ? threads : 1;
 
-    libsais_compute_phi_omp(SA, PLCP, n, threads);
-    libsais_compute_plcp_gsa_omp(T, PLCP, n, threads);
+    if (libsais_compute_plcp_gsa_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_gsa_irreducible_fill_omp(T, SA, PLCP, n, threads);
+
+        return 0;
+    }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+        libsais_compute_plcp_touch(PLCP, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_phi(SA, PLCP, n, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_plcp_gsa(T, PLCP, n, omp_block_start, omp_block_size);
+    }
 
     return 0;
 }
@@ -14286,8 +15285,37 @@ int32_t libsais_plcp_int_omp(const int32_t * T, const int32_t * SA, int32_t * PL
     threads = threads > 0 ? threads : (omp_get_max_threads() / omp_get_num_threads());
     threads = threads > 0 ? threads : 1;
 
-    libsais_compute_phi_omp(SA, PLCP, n, threads);
-    libsais_compute_plcp_int_omp(T, PLCP, n, threads);
+    if (libsais_compute_plcp_int_irreducible_sample(T, SA, n))
+    {
+        libsais_compute_plcp_int_irreducible_fill_omp(T, SA, PLCP, n, threads);
+
+        return 0;
+    }
+
+    #pragma omp parallel num_threads(threads) if(threads > 1 && n >= 65536)
+    {
+        fast_sint_t omp_thread_num    = omp_get_thread_num();
+        fast_sint_t omp_num_threads   = omp_get_num_threads();
+        fast_sint_t omp_block_stride  = (n / omp_num_threads) & (-16);
+        fast_sint_t omp_block_start   = omp_thread_num * omp_block_stride;
+        fast_sint_t omp_block_size    = omp_thread_num < omp_num_threads - 1 ? omp_block_stride : n - omp_block_start;
+
+        libsais_compute_plcp_touch(PLCP, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_phi(SA, PLCP, n, omp_block_start, omp_block_size);
+
+        if (omp_num_threads > 1)
+        {
+            #pragma omp barrier
+        }
+
+        libsais_compute_plcp_int(T, PLCP, n, omp_block_start, omp_block_size);
+    }
 
     return 0;
 }
